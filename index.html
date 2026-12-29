@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="Tap Rally: a one-tap padel rally game in plain JavaScript and Canvas.">
+<title>Tap Rally</title>
+<style>
+  :root { --ink:#12263a; --cream:#fff6e6; --lime:#d8f24a; --coral:#ff6b4a; --court:#1f6fb2; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:#f4c98b; color:var(--ink);
+    font:600 16px/1.4 ui-rounded,"SF Pro Rounded","Nunito","Segoe UI",system-ui,sans-serif;
+    overflow:hidden; overscroll-behavior:none; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  .hud { position:fixed; left:0; right:0; top:0; display:flex; gap:10px; align-items:center;
+    padding:calc(12px + env(safe-area-inset-top)) 16px 0; pointer-events:none; }
+  .chip { background:var(--cream); border-radius:14px; padding:6px 14px; font-variant-numeric:tabular-nums; }
+  .chip b { font-size:22px; margin-left:6px; }
+  .spacer { flex:1; }
+  button { font:inherit; color:inherit; border:0; cursor:pointer; border-radius:16px; }
+  button:focus-visible { outline:3px solid var(--ink); outline-offset:3px; }
+  #mute { white-space:nowrap; pointer-events:auto; background:var(--cream); min-width:44px; height:44px; padding:0 12px; }
+  .pads { position:fixed; left:0; right:0; bottom:0; display:flex; justify-content:space-between; gap:12px;
+    padding:0 16px calc(16px + env(safe-area-inset-bottom)); pointer-events:none; }
+  .pads button { pointer-events:auto; height:68px; flex:1; max-width:240px; font-size:20px; touch-action:none;
+    user-select:none; -webkit-user-select:none; box-shadow:0 4px 0 rgba(18,38,58,.35); }
+  .pads button:active { transform:translateY(3px); box-shadow:0 1px 0 rgba(18,38,58,.35); }
+  .pads small { display:block; font-size:12px; font-weight:600; }
+  #lob { background:var(--cream); } #swing { background:var(--lime); }
+  #panel { position:fixed; inset:0; display:grid; place-items:center; padding:20px; background:rgba(18,38,58,.45); }
+  #panel[hidden] { display:none; }
+  .card { background:var(--cream); border-radius:24px; padding:24px 26px; width:min(420px,100%); max-height:100%; overflow:auto; }
+  h1 { margin:0 0 4px; font-size:36px; line-height:1.05; }
+  .card p { margin:8px 0; font-weight:500; } .card ul { margin:10px 0 18px; padding-left:20px; font-weight:500; }
+  .card li { margin:6px 0; }
+  #start { background:var(--coral); color:#2a0b02; width:100%; height:56px; font-size:20px; }
+  @media (max-width:430px) { .best { display:none; } }
+  @media (pointer:coarse) { .pads small { display:none; } }
+</style>
+</head>
+<body>
+<canvas id="game" role="img" aria-label="Side view of a padel court with glass back walls. You are on the left."></canvas>
+<div class="hud">
+  <div class="chip">Score<b id="score">0</b></div>
+  <div class="chip best">Best<b id="best">0</b></div>
+  <div class="chip" id="lives" aria-label="3 lives">●●●</div>
+  <div class="spacer"></div>
+  <button id="mute" aria-pressed="false">Sound on</button>
+</div>
+<div class="pads">
+  <button id="lob">Lob<small>L or Shift</small></button>
+  <button id="swing">Swing<small>Tap or Space</small></button>
+</div>
+<div id="panel"><div class="card">
+  <h1 id="title">Tap Rally</h1>
+  <p id="lead">Keep the padel rally alive.</p>
+  <ul id="how">
+    <li><b>Swing</b> when the ring closes on the ball.</li>
+    <li>Deep balls bounce off the <b>glass</b> behind you. Wait, then hit.</li>
+    <li>Opponent at the net? <b>Lob</b> over them. If they stay back, just swing.</li>
+  </ul>
+  <button id="start">Play</button>
+</div></div>
+<div id="say" aria-live="polite" style="position:absolute;left:-9999px"></div>
+<script>
+'use strict';
+/* Tap Rally. Side view of a padel court, in "world" units:
+   1000 wide, ground at y = 440, y grows downward. Physics runs at a fixed
+   step, so a shot can be simulated ahead of time and will land exactly there. */
+const GROUND = 440, NET_X = 500, NET_H = 72, WALL_L = 40, WALL_R = 960, GLASS_H = 200, FENCE_H = 285;
+const G = 1150, R = 13, STEP = 1 / 120, HIT_Y = 372;
+const PERFECT = 0.065, GOOD = 0.14, LATE = 0.23;   // seconds either side of the ideal moment
+
+const $ = id => document.getElementById(id);
+const cv = $('game'), ctx = cv.getContext('2d');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const store = {
+  get() { try { return +localStorage.getItem('tap-rally-best') || 0; } catch { return 0; } },
+  set(v) { try { localStorage.setItem('tap-rally-best', v); } catch { /* private mode: best score is not kept */ } }
+};
+
+const S = { mode: 'menu', score: 0, best: store.get(), lives: 3, rally: 0, clock: 0, wait: 0,
+  ball: null, plan: null, turn: 'you', cool: 0, pops: [], trail: [], shake: 0,
+  you: { x: 200, swing: 0, home: 200 }, foe: { x: 800, swing: 0, home: 820, atNet: false } };
+
+/* ---------- physics ---------- */
+function stepBall(b, dt) {
+  let ev = null;
+  b.vy += G * dt; b.x += b.vx * dt; b.y += b.vy * dt;
+  if (b.y > GROUND - R) { b.y = GROUND - R; b.vy *= -0.76; b.vx *= 0.88; b.bounces++; ev = 'floor'; }
+  const hitL = b.x < WALL_L + R && b.vx < 0, hitR = b.x > WALL_R - R && b.vx > 0;
+  if (hitL || hitR) {
+    b.x = hitL ? WALL_L + R : WALL_R - R;
+    const glass = b.y > GROUND - GLASS_H;
+    b.vx *= glass ? -0.72 : -0.32;              // glass is lively, the mesh above it is dead
+    if (!glass) b.vy *= 0.6;
+    b.walls++; ev = glass ? 'glass' : 'mesh';
+  }
+  return ev;
+}
+/* Aim a ball at a landing spot, slowing it until it clears the net. */
+function shoot(x, y, land, time) {
+  const drop = GROUND - R - y;
+  for (let t = time; ; t += 0.03) {
+    const vx = (land - x) / t, vy = drop / t - G * t / 2;
+    const n = (NET_X - x) / vx, yn = y + vy * n + G * n * n / 2;
+    if (yn < GROUND - NET_H - R - 10 || t > 2.2) return { x, y, vx, vy, bounces: 0, walls: 0 };
+  }
+}
+/* Look ahead for the best moment to hit. A short ball is taken soon after it
+   bounces. A deep one is left to come back off the glass. */
+function planHit(ball) {
+  const b = { ...ball }; let best = null, after = null, bounceAt = 0, deep = false;
+  for (let t = STEP; t < 5; t += STEP) {
+    stepBall(b, STEP);
+    if (b.bounces > 1) break;
+    if (b.bounces < 1) continue;
+    if (!bounceAt) { bounceAt = t; deep = Math.min(b.x - WALL_L, WALL_R - b.x) < 150; }
+    const c = { at: S.clock + t, x: b.x, y: b.y, glass: b.walls > 0, d: Math.abs(b.y - HIT_Y) };
+    if (b.walls) { if (!after || c.d <= after.d) after = c; }
+    else if (t - bounceAt < 0.27) best = c;
+  }
+  return deep && after && after.d < 45 ? after : best || after;
+}
+
+/* ---------- rally flow ---------- */
+const rnd = (a, b) => a + Math.random() * (b - a);
+const pace = () => Math.max(0.78, 1.2 - S.rally * 0.016);
+
+function serve() {
+  S.rally = 0; S.turn = 'foe'; S.foe.atNet = false; S.foe.x = S.foe.home; S.trail = [];
+  // Underarm serve: the ball is dropped, bounces, and is hit below the waist.
+  S.ball = { x: S.foe.home - 32, y: 330, vx: 0, vy: 0, bounces: 0, walls: 0, serve: true };
+  S.plan = null;
+}
+function foeHits(hard) {
+  const b = S.ball, deep = Math.random() < 0.45;
+  const land = deep ? rnd(105, 165) : rnd(210, 330);
+  S.ball = shoot(b.x, b.y, land, pace() * (hard ? 0.8 : 1));
+  S.turn = 'you'; S.foe.swing = 1; S.plan = planHit(S.ball); sound(hard ? 'smash' : 'hit');
+  S.foe.atNet = !b.serve && S.rally > 2 && Math.random() < 0.42;
+}
+function youHit(lob) {
+  if (S.mode !== 'play' || S.cool > 0) return;
+  S.you.swing = 1; S.cool = 0.28;
+  if (S.turn !== 'you' || !S.plan) return;
+  const off = Math.abs(S.plan.at - S.clock);
+  if (off > LATE) {
+    sound('whiff');
+    const early = S.plan.at - S.clock;          // one real swing per ball, so mashing the button does not work
+    if (early > 0 && early < 0.6) { S.cool = early + LATE + 0.05; pop('Too early', S.you.x + 40, 285); }
+    return;
+  }
+  const b = S.ball, grade = off < PERFECT ? 2 : off < GOOD ? 1 : 0;
+  const beaten = lob && S.foe.atNet, wrong = lob !== S.foe.atNet;
+  S.rally++; S.score += 1 + (grade === 2 ? 1 : 0) + (beaten ? 2 : 0);
+  pop(beaten ? 'Over the top! +' + (grade === 2 ? 4 : 3) : grade === 2 ? 'Perfect +2' : grade ? 'Good +1' : 'Just made it +1', b.x, b.y - 60);
+  const volley = !lob && S.foe.atNet;
+  S.ball = shoot(b.x, b.y, lob ? rnd(845, 890) : rnd(690, 830), lob ? 1.65 : 1.0);
+  S.turn = 'foe'; S.trail = []; sound(grade === 2 ? 'perfect' : 'hit');
+  S.plan = volley ? { at: S.clock + (625 - S.ball.x) / S.ball.vx, x: 625, volley: true } : planHit(S.ball);
+  S.plan.hard = (wrong && S.rally > 2) || grade === 0;
+  if (!volley) S.foe.atNet = false;
+  hud();
+}
+function lose(why) {
+  S.lives--; S.wait = 1.3; S.plan = null; S.ball.dead = true; S.shake = calm ? 0 : 1;
+  pop(why, 230, 250); sound('miss'); hud();
+  if (S.lives <= 0) setTimeout(over, 900);
+}
+function tick(dt) {
+  S.clock += dt; S.cool -= dt; S.shake = Math.max(0, S.shake - dt * 3);
+  for (const p of [S.you, S.foe]) p.swing = Math.max(0, p.swing - dt * 4.5);
+  S.pops = S.pops.filter(p => (p.t += dt) < 1.1);
+  if (S.mode !== 'play') return;
+  if (S.wait > 0) { S.wait -= dt; if (S.ball) stepBall(S.ball, dt); if (S.wait <= 0 && S.lives > 0) serve(); move(dt); return; }
+
+  const b = S.ball, ev = stepBall(b, dt);
+  if (ev) sound(ev);
+  if ((S.trail.push([b.x, b.y])) > 16) S.trail.shift();
+  if (b.serve) { if (b.bounces === 1 && b.vy > -40) foeHits(false); move(dt); return; }
+  if (S.turn === 'foe' && S.clock >= S.plan.at) foeHits(S.plan.hard);
+  else if (S.turn === 'you' && b.bounces > 1) lose('Two bounces!');
+  move(dt);
+}
+function move(dt) {
+  const go = (p, to, v) => { const d = to - p.x; p.x += Math.sign(d) * Math.min(Math.abs(d), v * dt); };
+  go(S.you, S.turn === 'you' && S.plan ? Math.max(72, S.plan.x - 62) : S.you.home, 460);
+  go(S.foe, S.turn === 'foe' && S.plan ? Math.min(928, S.plan.x + 62) : S.foe.atNet ? 645 : S.foe.home, 520);
+}
+
+/* ---------- screens ---------- */
+function hud() {
+  $('score').textContent = S.score; $('best').textContent = Math.max(S.best, S.score);
+  $('lives').textContent = '●'.repeat(Math.max(0, S.lives)) + '○'.repeat(3 - Math.max(0, S.lives));
+  $('lives').setAttribute('aria-label', S.lives + ' lives');
+}
+function begin() {
+  audio(); Object.assign(S, { mode: 'play', score: 0, lives: 3, wait: 0, pops: [], cool: 0.2 });
+  S.you.x = S.you.home; $('panel').hidden = true; $('start').blur(); hud(); serve();
+}
+function over() {
+  const record = S.score > S.best; if (record) { S.best = S.score; store.set(S.best); }
+  S.mode = 'menu'; $('title').textContent = record ? 'New best: ' + S.score : 'You scored ' + S.score;
+  $('lead').textContent = record ? 'That beats every rally so far.' : 'Your best is ' + S.best + '.';
+  $('start').textContent = 'Play again'; $('panel').hidden = false; $('start').focus();
+  $('say').textContent = $('title').textContent; hud();
+}
+function pop(text, x, y) { S.pops.push({ text, x: Math.max(130, Math.min(870, x)), y, t: 0 }); }
+
+/* ---------- sound: all generated, no audio files ---------- */
+let ac = null, muted = false;
+function audio() {
+  try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); } catch { ac = null; }
+}
+const NOTES = { hit: [320, 150, .09, 'triangle', .3], smash: [420, 110, .12, 'square', .12], perfect: [660, 990, .16, 'triangle', .28],
+  floor: [170, 90, .07, 'sine', .3], glass: [1250, 820, .1, 'sine', .16], mesh: [240, 180, .14, 'sawtooth', .07],
+  whiff: [260, 420, .08, 'sine', .07], miss: [260, 90, .35, 'triangle', .25] };
+function sound(k) {
+  if (!ac || muted) return;
+  const [a, b, d, type, v] = NOTES[k], o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(a, t); o.frequency.exponentialRampToValueAtTime(b, t + d);
+  g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + d);
+}
+
+/* ---------- drawing ---------- */
+let W = 0, H = 0, scale = 1, ox = 0, oy = 0, view = 1000, cam = 330;
+function resize() {
+  const dpr = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const top = 64, bottom = 96;
+  // On an upright phone, show two thirds of the court and let the camera follow the ball.
+  view = W / H < 0.8 && !calm ? 660 : 1000;
+  scale = Math.min(W / view, (H - top - bottom) / 400);
+  oy = top + (H - top - bottom - 400 * scale) / 2 - 100 * scale;
+  resize.dpr = dpr;
+}
+const box = (x, y, w, h, r, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); };
+function wall(x) {
+  ctx.strokeStyle = 'rgba(18,38,58,.35)'; ctx.lineWidth = 1.5; ctx.beginPath();
+  for (let y = GROUND - FENCE_H; y < GROUND - GLASS_H; y += 12) { ctx.moveTo(x - 8, y); ctx.lineTo(x + 8, y + 12); ctx.moveTo(x + 8, y); ctx.lineTo(x - 8, y + 12); }
+  ctx.stroke();
+  box(x - 6, GROUND - GLASS_H, 12, GLASS_H, 3, 'rgba(214,244,255,.75)');
+  ctx.strokeStyle = '#12263a'; ctx.lineWidth = 3; ctx.strokeRect(x - 8, GROUND - FENCE_H, 16, FENCE_H);
+}
+function person(p, dir, shirt, skin, hair) {
+  const x = p.x, y = GROUND, a = -0.5 + (1 - p.swing) * 0.2 - Math.sin(p.swing * Math.PI) * 1.5;
+  ctx.fillStyle = 'rgba(18,38,58,.22)'; ctx.beginPath(); ctx.ellipse(x, y + 2, 34, 7, 0, 0, 7); ctx.fill();
+  box(x - 16, y - 34, 12, 34, 5, skin); box(x + 4, y - 34, 12, 34, 5, skin);
+  box(x - 18, y - 9, 16, 10, 5, '#fff'); box(x + 2, y - 9, 16, 10, 5, '#fff');
+  box(x - 19, y - 52, 38, 24, 8, '#12263a'); box(x - 21, y - 96, 42, 52, 15, shirt);
+  ctx.fillStyle = skin; ctx.beginPath(); ctx.arc(x, y - 114, 21, 0, 7); ctx.fill();
+  ctx.fillStyle = hair; ctx.beginPath(); ctx.arc(x, y - 117, 22, Math.PI, 0); ctx.fill();
+  box(x - 22, y - 122, 44, 7, 3, shirt);
+  ctx.fillStyle = '#12263a'; ctx.beginPath(); ctx.arc(x + dir * 10, y - 111, 3, 0, 7); ctx.fill();
+  ctx.save(); ctx.translate(x + dir * 14, y - 80); ctx.scale(dir, 1); ctx.rotate(a + 0.5);
+  box(-4, -6, 30, 12, 6, skin); box(22, -4, 16, 8, 3, '#12263a');
+  ctx.fillStyle = '#12263a'; ctx.beginPath(); ctx.ellipse(52, 0, 20, 17, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = shirt; ctx.beginPath(); ctx.ellipse(52, 0, 15, 12, 0, 0, 7); ctx.fill(); ctx.restore();
+}
+function draw() {
+  const d = resize.dpr; ctx.setTransform(d, 0, 0, d, 0, 0);
+  if (view < 1000) { const to = 330 + 340 * Math.max(0, Math.min(1, (S.ball ? S.ball.x : 0) / 1000)); cam += (to - cam) * 0.12; } else cam = 500;
+  ox = W / 2 - cam * scale;
+  const sky = ctx.createLinearGradient(0, 0, 0, H); sky.addColorStop(0, '#ffb37a'); sky.addColorStop(1, '#ffe3b0');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  const j = S.shake ? Math.sin(S.clock * 70) * 6 * S.shake : 0;
+  ctx.setTransform(d * scale, 0, 0, d * scale, d * (ox + j * scale), d * oy);
+  const L = -ox / scale - 20, w = W / scale + 40;
+  ctx.fillStyle = '#fff1cf'; ctx.beginPath(); ctx.arc(690, 300, 92, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e58b62'; ctx.beginPath(); ctx.moveTo(L, GROUND);
+  for (let x = L; x <= L + w; x += 20) ctx.lineTo(x, 372 + Math.sin(x / 90) * 16 + Math.sin(x / 37) * 7);
+  ctx.lineTo(L + w, GROUND); ctx.fill();
+  ctx.fillStyle = '#154d7d'; ctx.fillRect(L, GROUND, w, H / scale + 400);
+  box(WALL_L, GROUND, WALL_R - WALL_L, 26, 0, '#1f6fb2');
+  ctx.fillStyle = '#fff'; for (const x of [215, 785]) ctx.fillRect(x - 3, GROUND, 6, 26);
+  ctx.fillRect(WALL_L, GROUND, WALL_R - WALL_L, 3);
+  wall(WALL_L); wall(WALL_R);
+  box(NET_X - 3, GROUND - NET_H, 6, NET_H, 2, '#12263a'); box(NET_X - 6, GROUND - NET_H - 5, 12, 9, 3, '#fff');
+  person(S.foe, -1, '#ff6b4a', '#e3ab82', '#3b2217'); person(S.you, 1, '#17a398', '#c98a5e', '#161616');
+
+  if (S.mode === 'play' && S.foe.atNet && S.turn === 'you') label('At the net: lob!', S.foe.x, GROUND - 168, '#12263a', '#fff6e6');
+  const b = S.ball;
+  if (b && S.mode === 'play') {
+    if (S.turn === 'you' && S.plan) {
+      const left = S.plan.at - S.clock;
+      if (left > -LATE && left < 0.9) {
+        const r = 24 + Math.max(0, left) * 95, hot = Math.abs(left) < GOOD;
+        ctx.strokeStyle = 'rgba(18,38,58,.35)'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(S.plan.x, S.plan.y, 24, 0, 7); ctx.stroke();
+        ctx.strokeStyle = hot ? '#d8f24a' : '#fff'; ctx.lineWidth = hot ? 8 : 5; ctx.beginPath(); ctx.arc(S.plan.x, S.plan.y, r, 0, 7); ctx.stroke();
+      }
+      if (S.plan.glass && !b.walls) label('Off the glass: wait', 175, 262, '#12263a', '#d6f4ff');
+    }
+    if (!calm) S.trail.forEach(([x, y], i) => { ctx.fillStyle = `rgba(216,242,74,${i / 40})`; ctx.beginPath(); ctx.arc(x, y, R * i / 18, 0, 7); ctx.fill(); });
+    ctx.fillStyle = 'rgba(18,38,58,.25)'; ctx.beginPath(); ctx.ellipse(b.x, GROUND + 3, 13, 4, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#12263a'; ctx.beginPath(); ctx.arc(b.x, b.y, R + 2.5, 0, 7); ctx.fill();
+    ctx.fillStyle = '#d8f24a'; ctx.beginPath(); ctx.arc(b.x, b.y, R, 0, 7); ctx.fill();
+  }
+  for (const p of S.pops) { ctx.globalAlpha = Math.min(1, (1.1 - p.t) * 3); label(p.text, p.x, p.y - (calm ? 0 : p.t * 40), '#fff6e6', '#12263a'); ctx.globalAlpha = 1; }
+}
+function label(text, x, y, bg, fg) {
+  const size = Math.max(22, 14 / scale); ctx.font = `700 ${size}px ui-rounded,"Nunito","Segoe UI",system-ui,sans-serif`;
+  const w = ctx.measureText(text).width + size; 
+  const l = -ox / scale, e = l + W / scale; x = Math.max(l + w / 2 + 6, Math.min(e - w / 2 - 6, x));
+  box(x - w / 2, y - size * .85, w, size * 1.7, size * .6, bg);
+  ctx.fillStyle = fg; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, x, y + 1);
+}
+
+/* ---------- input ---------- */
+const press = (el, fn) => el.addEventListener('pointerdown', e => { e.preventDefault(); fn(); });
+press($('swing'), () => youHit(false)); press($('lob'), () => youHit(true)); press(cv, () => youHit(false));
+$('start').addEventListener('click', begin);
+$('mute').addEventListener('click', () => { muted = !muted; $('mute').textContent = muted ? 'Sound off' : 'Sound on'; $('mute').setAttribute('aria-pressed', muted); $('mute').blur(); });
+addEventListener('keydown', e => {
+  if (e.repeat || S.mode !== 'play') return;
+  if (e.code === 'Space' && document.activeElement.id !== 'mute') { e.preventDefault(); youHit(false); }
+  if (e.code === 'KeyL' || e.key === 'Shift') youHit(true);
+});
+addEventListener('resize', resize);
+
+let last = 0, acc = 0;
+function frame(now) {
+  acc += Math.min(0.1, (now - last) / 1000 || 0); last = now;   // a hidden tab simply pauses
+  while (acc >= STEP) { tick(STEP); acc -= STEP; }
+  draw(); requestAnimationFrame(frame);
+}
+resize(); hud(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
